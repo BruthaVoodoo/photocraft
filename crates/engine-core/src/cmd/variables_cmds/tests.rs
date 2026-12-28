@@ -413,6 +413,32 @@ fn visibility_export_session(names: &[&str]) -> Session {
 }
 
 #[test]
+fn export_data_sets_rejects_unmatched_names_before_writing() {
+    let mut s = visibility_export_session(&["A", "B"]);
+    let dir = tmp("unmatched");
+    let err = s.execute("file.export.dataSetsAsFiles", json!({"dir": dir, "dataSets": ["A", "C", "D"]})).unwrap_err();
+    assert!(matches!(&err, EngineError::BadParams { msg, .. } if msg.contains("`C`") && msg.contains("`D`")), "{err}");
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+
+    let result = s.execute("file.export.dataSetsAsFiles", json!({"dir": dir, "dataSets": ["B", "A"]})).unwrap();
+    assert_eq!(result["files"], json!([format!("{dir}/A.psd"), format!("{dir}/B.psd")]));
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+}
+
+#[test]
+fn export_data_sets_matches_overlong_unicode_names() {
+    let stored = "é".repeat(255);
+    let requested = format!("{stored}suffix");
+    let mut s = visibility_export_session(&[&stored]);
+    let applied = s.execute("image.applyDataSet", json!({"name": requested})).unwrap();
+    assert_eq!(applied["applied"], stored);
+    let dir = tmp("long-name");
+    let result = s.execute("file.export.dataSetsAsFiles", json!({"dir": dir, "dataSets": [requested], "naming": "row-{index}"})).unwrap();
+    assert_eq!(result["files"], json!([format!("{dir}/row-001.psd")]));
+    assert!(std::path::Path::new(&format!("{dir}/row-001.psd")).is_file());
+}
+
+#[test]
 fn export_data_sets_rejects_collisions_before_writing() {
     for (label, names, naming, collision) in [
         // A space is kept (#13758); `/` maps to `_`.

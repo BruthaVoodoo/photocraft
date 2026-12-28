@@ -462,11 +462,19 @@ fn replaces_locked_text(doc: &Document, vars: &Variables, set: &DataSet) -> bool
     })
 }
 
+/// Prefer an exact name, falling back to the first 255 characters for a name saved at the limit.
+fn data_set_index(vars: &Variables, name: &str) -> Option<usize> {
+    vars.data_set_index(name).or_else(|| {
+        let (end, _) = name.char_indices().nth(255)?;
+        vars.data_set_index(&name[..end])
+    })
+}
+
 /// Resolve a data set from `{name}` or `{index}`.
 fn resolve_set(s: &Session, p: &Value, cmd: &str) -> Result<(DataSet, usize)> {
     let vars = &s.active().ok_or(EngineError::NoDocument)?.doc.variables;
     if let Some(name) = p.get("name").and_then(Value::as_str) {
-        let i = vars.data_set_index(name).ok_or_else(|| bad(cmd, format!("no data set `{name}`")))?;
+        let i = data_set_index(vars, name).ok_or_else(|| bad(cmd, format!("no data set `{name}`")))?;
         Ok((vars.data_sets[i].clone(), i))
     } else if let Some(i) = p.get("index").and_then(Value::as_u64) {
         let i = i as usize;
@@ -831,8 +839,8 @@ fn split_csv(line: &str, delim: u8) -> Vec<String> {
 /// for all of them.
 fn export_as_files(s: &mut Session, p: &Value) -> Result<Value> {
     let dir = p.get("dir").and_then(Value::as_str).ok_or_else(|| bad("file.export.dataSetsAsFiles", "need `dir`"))?.to_string();
-    // Planned here, before the job starts: a batch with colliding names or a refused image path
-    // fails at once and writes nothing.
+    // Planned here, before the job starts: a batch with unmatched names, colliding filenames or
+    // a refused image path fails at once and writes nothing.
     let export = DataSetExport::plan(s, p)?;
     let label = "Export Data Sets as Files";
     // The document is held while the sets are written, as the reference does with its Progress window: the export
@@ -954,6 +962,23 @@ pub fn export_data_sets_report_with(s: &Session, p: &Value, write: impl FnMut(&s
     export.run(|_, _| Ok(()), write)
 }
 
+/// Resolve every requested name before selecting rows, so a partial match never writes a batch.
+fn export_set_names<'a>(vars: &'a Variables, names: &[Value]) -> Result<HashSet<&'a str>> {
+    let mut matched = HashSet::new();
+    let mut unmatched = Vec::new();
+    for name in names.iter().filter_map(Value::as_str) {
+        if let Some(i) = data_set_index(vars, name) {
+            matched.insert(vars.data_sets[i].name.as_str());
+        } else {
+            unmatched.push(format!("`{name}`"));
+        }
+    }
+    if !unmatched.is_empty() {
+        return Err(bad("file.export.dataSetsAsFiles", format!("no data sets named {}", unmatched.join(", "))));
+    }
+    Ok(matched)
+}
+
 /// A planned `file.export.dataSetsAsFiles`: the data sets to export from a snapshot of the
 /// document, each with its file name, checked and named before anything is written. Runs on any
 /// thread ([`DataSetExport::run`]).
@@ -992,10 +1017,10 @@ impl DataSetExport {
         let st = s.active().ok_or(EngineError::NoDocument)?;
         let original = st.doc.clone();
         let vars = original.variables.clone();
-        let wanted: Option<Vec<String>> =
-            p.get("dataSets").and_then(Value::as_array).map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect());
+        let wanted = p.get("dataSets").and_then(Value::as_array).map(|names| export_set_names(&vars, names)).transpose()?;
         // Each chosen set keeps its place among the document's data sets, whatever its name repeats (CodeRabbit on #16239).
-        let chosen: Vec<(usize, &DataSet)> = vars.data_sets.iter().enumerate().filter(|(_, d)| wanted.as_ref().is_none_or(|w| w.contains(&d.name))).collect();
+        let chosen: Vec<(usize, &DataSet)> =
+            vars.data_sets.iter().enumerate().filter(|(_, d)| wanted.as_ref().is_none_or(|w| w.contains(d.name.as_str()))).collect();
         let positions: Vec<usize> = chosen.iter().map(|(i, _)| *i).collect();
         let sets: Vec<DataSet> = chosen.into_iter().map(|(_, d)| d.clone()).collect();
         if sets.is_empty() {
