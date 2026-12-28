@@ -429,12 +429,12 @@ enum ServerOptionError {
     BridgeWhenClosed,
     /// `mcp` without a bridge keeps to the roots it is given, so it needs both (AGENTS.md rule 18).
     #[error(
-        "`mcp` needs folders to keep to: give both --automation-read-root DIR and --automation-write-root DIR, or --bridge PORT for a running `photocraft --control PORT`, which keeps agents to its own folders (docs/mcp.md)"
+        "`mcp` needs folders to keep to: missing {0}; give both --automation-read-root DIR and --automation-write-root DIR, or --bridge PORT for a running `photocraft --control PORT`, which keeps agents to its own folders (docs/mcp.md)"
     )]
-    McpNeedsRoots,
+    McpNeedsRoots(&'static str),
     /// `mcp --headless` keeps to the roots it is given, so it needs both (AGENTS.md rule 18).
-    #[error("a headless session needs folders to keep to: give both --automation-read-root DIR and --automation-write-root DIR (docs/mcp.md)")]
-    HeadlessNeedsRoots,
+    #[error("a headless session needs folders to keep to: missing {0}; give both --automation-read-root DIR and --automation-write-root DIR (docs/mcp.md)")]
+    HeadlessNeedsRoots(&'static str),
 }
 
 impl ServerOptionError {
@@ -442,7 +442,7 @@ impl ServerOptionError {
         let kind = match self {
             Self::BridgeVar(_) | Self::GpuVar(_) => ErrorKind::ValueValidation,
             Self::BridgeRoots | Self::BridgeGpu | Self::HeadlessBridge(_) | Self::BridgeWhenClosed => ErrorKind::ArgumentConflict,
-            Self::NeedsTransport { .. } | Self::McpNeedsRoots | Self::HeadlessNeedsRoots => ErrorKind::MissingRequiredArgument,
+            Self::NeedsTransport { .. } | Self::McpNeedsRoots(_) | Self::HeadlessNeedsRoots(_) => ErrorKind::MissingRequiredArgument,
         };
         cmd.error(kind, self)
     }
@@ -690,11 +690,15 @@ fn check_gpu_env(cmd: &mut clap::Command, m: &ArgMatches) -> Result<(), clap::Er
 }
 
 /// `mcp` without a bridge refuses to start without both roots, whatever the open window's agent
-/// settings are (AGENTS.md rule 18): it keeps to the folders it is given. `error` says so.
-fn check_roots(cmd: &mut clap::Command, name: &str, roots: &AutomationArgs, error: ServerOptionError) -> Result<(), clap::Error> {
-    if !roots.automation_read_root.is_empty() && roots.automation_write_root.is_some() {
-        return Ok(());
-    }
+/// settings are (AGENTS.md rule 18): it keeps to the folders it is given.
+fn check_roots(cmd: &mut clap::Command, name: &str, roots: &AutomationArgs, needs_roots: fn(&'static str) -> ServerOptionError) -> Result<(), clap::Error> {
+    let missing = match (roots.automation_read_root.is_empty(), roots.automation_write_root.is_none()) {
+        (true, true) => "--automation-read-root and --automation-write-root",
+        (true, false) => "--automation-read-root",
+        (false, true) => "--automation-write-root",
+        (false, false) => return Ok(()),
+    };
+    let error = needs_roots(missing);
     Err(match cmd.find_subcommand_mut(name) {
         Some(sub) => error.into_clap(sub),
         None => error.into_clap(cmd),
@@ -715,6 +719,19 @@ fn check_server(sub: &mut clap::Command, m: &ArgMatches, has_transport: bool, tr
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mcp_error_names_the_missing_roots() {
+        for (read, write, expected) in [
+            (vec![], Some(PathBuf::from("work")), "missing --automation-read-root;"),
+            (vec![PathBuf::from("work")], None, "missing --automation-write-root;"),
+            (vec![], None, "missing --automation-read-root and --automation-write-root;"),
+        ] {
+            let roots = AutomationArgs { automation_read_root: read, automation_write_root: write };
+            let error = check_roots(&mut Cli::command(), "mcp", &roots, ServerOptionError::McpNeedsRoots).unwrap_err();
+            assert!(error.to_string().contains(expected), "{error}");
+        }
+    }
 
     /// `--pdf-dpi` only takes a positive finite number: a mistyped value is refused at parse time
     /// instead of silently becoming the importer's 300 DPI fallback.
