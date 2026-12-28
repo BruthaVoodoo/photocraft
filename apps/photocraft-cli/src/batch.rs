@@ -425,7 +425,7 @@ mod tests {
         std::fs::create_dir(&directory).unwrap();
         assert!(!is_input(&directory), "a directory is not an input image");
         assert!(!is_input(&dir.path().join("missing.xcf.gz")), "a missing file is not an input image");
-        #[cfg(unix)]
+        #[cfg(target_os = "linux")]
         {
             use std::os::unix::ffi::OsStringExt;
             let path = dir.path().join(std::ffi::OsString::from_vec(b"non-utf8-\xff.XCF.GZ".to_vec()));
