@@ -259,7 +259,7 @@ mod tests {
         assert!(read_file_within("/dev/zero", 1 << 30).is_err_and(|e| e.kind() == std::io::ErrorKind::InvalidInput));
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     #[test]
     fn read_file_within_reads_a_path_that_is_not_utf8() {
         use std::os::unix::ffi::OsStrExt;
