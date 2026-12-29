@@ -430,6 +430,18 @@ fn export_data_sets_rejects_unmatched_names_before_writing() {
 }
 
 #[test]
+fn export_data_sets_rejects_non_string_entries_before_writing() {
+    let mut s = visibility_export_session(&["A"]);
+    let root = tmp("non-string");
+    let dir = format!("{root}/out");
+    let err = s.execute("file.export.dataSetsAsFiles", json!({"dir": dir, "dataSets": ["A", 5]})).unwrap_err();
+    assert!(matches!(err, EngineError::BadParams { .. }), "{err}");
+    let message = err.to_string();
+    assert!(message.contains("dataSets[1]") && message.contains("got 5"), "{message}");
+    assert!(!std::path::Path::new(&dir).exists());
+}
+
+#[test]
 fn export_data_sets_rejects_collisions_before_writing() {
     for (label, names, naming, collision) in [
         // A space is kept (#13758); `/` maps to `_`.
