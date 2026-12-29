@@ -413,6 +413,18 @@ fn visibility_export_session(names: &[&str]) -> Session {
 }
 
 #[test]
+fn export_data_sets_rejects_invalid_entries_before_writing() {
+    let mut s = visibility_export_session(&["A"]);
+    let dir = tmp("invalid-selection");
+    for (selection, entry) in [(json!(["A", 5]), "not 5"), (json!(["A", "missing"]), "`missing`")] {
+        let err = s.execute("file.export.dataSetsAsFiles", json!({"dir": dir, "dataSets": selection})).unwrap_err();
+        let EngineError::BadParams { msg, .. } = err else { panic!("expected BadParams, got {err}") };
+        assert!(msg.contains("dataSets[1]") && msg.contains(entry), "{msg}");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+    }
+}
+
+#[test]
 fn export_data_sets_rejects_collisions_before_writing() {
     for (label, names, naming, collision) in [
         // A space is kept (#13758); `/` maps to `_`.

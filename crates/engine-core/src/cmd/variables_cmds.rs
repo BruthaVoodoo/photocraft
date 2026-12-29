@@ -992,10 +992,22 @@ impl DataSetExport {
         let st = s.active().ok_or(EngineError::NoDocument)?;
         let original = st.doc.clone();
         let vars = original.variables.clone();
-        let wanted: Option<Vec<String>> =
-            p.get("dataSets").and_then(Value::as_array).map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect());
+        let wanted = if let Some(entries) = p.get("dataSets").and_then(Value::as_array) {
+            let mut wanted = HashSet::with_capacity(entries.len());
+            for (i, value) in entries.iter().enumerate() {
+                let name = value.as_str().ok_or_else(|| bad("file.export.dataSetsAsFiles", format!("dataSets[{i}] must be a string, not {value}")))?;
+                if vars.data_set_index(name).is_none() {
+                    return Err(bad("file.export.dataSetsAsFiles", format!("dataSets[{i}]: no data set `{name}`")));
+                }
+                wanted.insert(name);
+            }
+            Some(wanted)
+        } else {
+            None
+        };
         // Each chosen set keeps its place among the document's data sets, whatever its name repeats (CodeRabbit on #16239).
-        let chosen: Vec<(usize, &DataSet)> = vars.data_sets.iter().enumerate().filter(|(_, d)| wanted.as_ref().is_none_or(|w| w.contains(&d.name))).collect();
+        let chosen: Vec<(usize, &DataSet)> =
+            vars.data_sets.iter().enumerate().filter(|(_, d)| wanted.as_ref().is_none_or(|w| w.contains(d.name.as_str()))).collect();
         let positions: Vec<usize> = chosen.iter().map(|(i, _)| *i).collect();
         let sets: Vec<DataSet> = chosen.into_iter().map(|(_, d)| d.clone()).collect();
         if sets.is_empty() {
