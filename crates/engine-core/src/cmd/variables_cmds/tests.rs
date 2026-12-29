@@ -413,6 +413,23 @@ fn visibility_export_session(names: &[&str]) -> Session {
 }
 
 #[test]
+fn export_data_sets_rejects_unmatched_names_before_writing() {
+    let mut s = visibility_export_session(&["A", "B"]);
+    let root = tmp("unmatched");
+    let dir = format!("{root}/out");
+    let err = s.execute("file.export.dataSetsAsFiles", json!({"dir": dir, "dataSets": ["A", "C", "b"]})).unwrap_err();
+    assert!(matches!(err, EngineError::BadParams { .. }), "{err}");
+    let message = err.to_string();
+    assert!(message.contains("`C`") && message.contains("`b`"), "{message}");
+    assert!(!std::path::Path::new(&dir).exists());
+
+    let out = s.execute("file.export.dataSetsAsFiles", json!({"dir": dir, "dataSets": ["B", "A"]})).unwrap();
+    let files = [format!("{dir}/A.psd"), format!("{dir}/B.psd")];
+    assert_eq!(out["files"], json!(files));
+    assert!(files.iter().all(|file| std::path::Path::new(file).is_file()));
+}
+
+#[test]
 fn export_data_sets_rejects_collisions_before_writing() {
     for (label, names, naming, collision) in [
         // A space is kept (#13758); `/` maps to `_`.
