@@ -992,8 +992,20 @@ impl DataSetExport {
         let st = s.active().ok_or(EngineError::NoDocument)?;
         let original = st.doc.clone();
         let vars = original.variables.clone();
-        let wanted: Option<Vec<String>> =
-            p.get("dataSets").and_then(Value::as_array).map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect());
+        let wanted: Option<Vec<String>> = p
+            .get("dataSets")
+            .and_then(Value::as_array)
+            .map(|entries| {
+                entries
+                    .iter()
+                    .enumerate()
+                    .map(|(i, entry)| {
+                        let name = entry.as_str().ok_or_else(|| bad("file.export.dataSetsAsFiles", format!("dataSets[{i}] must be a string, got {entry}")))?;
+                        Ok(name.to_string())
+                    })
+                    .collect::<Result<_>>()
+            })
+            .transpose()?;
         if let Some(wanted) = &wanted {
             let unmatched: Vec<_> = wanted.iter().filter(|name| vars.data_set_index(name).is_none()).map(|name| format!("`{name}`")).collect();
             if !unmatched.is_empty() {
