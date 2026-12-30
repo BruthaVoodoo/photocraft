@@ -101,6 +101,7 @@ impl PhotocraftApp {
             cam_preview: None,
             cam_drag: None,
             data_set_preview: Default::default(),
+            variables_rollback: None,
             held_erase: false,
             standard_maximized: false,
             last_stroke_history: None,

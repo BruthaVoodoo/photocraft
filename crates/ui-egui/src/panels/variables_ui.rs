@@ -545,6 +545,15 @@ fn layer_options(app: &PhotocraftApp) -> Vec<(u64, String, bool)> {
     st.doc.walk().iter().map(|(_, _, l)| (l.id.0, l.name.clone(), matches!(l.content, photocraft_doc::LayerContent::Text(_)))).collect()
 }
 
+/// Rollback state for `VariablesDialog` Apply clicks, held on `PhotocraftApp` because `DialogStack`
+/// drops the dialog on Cancel and returns `DialogResult::Cancel` with no payload.
+pub(crate) struct AppliedRollback {
+    checkpoint: photocraft_engine::analysis_cmds::Checkpoint,
+    history_generation: u64,
+    revision: u64,
+    journal_entries: Vec<(usize, String)>,
+}
+
 /// Menu entry points. Returns None for ids this module doesn't own.
 pub fn menu(app: &mut PhotocraftApp, id: &str, params: &Value) -> Option<Result<Value, String>> {
     let has_params = params.as_object().is_some_and(|o| !o.is_empty());
@@ -557,6 +566,7 @@ pub fn menu(app: &mut PhotocraftApp, id: &str, params: &Value) -> Option<Result<
         }
         _ => return None,
     };
+    app.variables_rollback = None;
     let state = app.session.active().map(|st| VariablesState::from_doc(&st.doc, page)).unwrap_or(VariablesState { page, ..Default::default() });
     let opened = app.framework.dialogs.open(VariablesDialog::new(state, layer_options(app)));
     Some(Ok(json!({"dialog": opened.value().to_string()})))
@@ -588,7 +598,37 @@ fn finish(app: &mut PhotocraftApp, answer: VariablesAnswer) -> Result<(), String
 pub(crate) fn take(app: &mut PhotocraftApp, _ctx: &egui::Context) {
     let pending = app.framework.dialogs.get_mut::<VariablesDialog>().and_then(|d| d.apply.take().map(|index| (index, d.state.clone())));
     if let Some((index, state)) = pending {
-        match save(app, &state, Some(index)) {
+        let journal_start = app.session.journal.len();
+        let before = app.session.active().map(|st| (st.doc.id, st.opening, st.history.generation(), st.revision));
+        let fresh_checkpoint = if app.variables_rollback.is_none() { photocraft_engine::analysis_cmds::Checkpoint::of(&app.session).ok() } else { None };
+        let contiguous = app.variables_rollback.as_ref().is_some_and(|applied| {
+            before.is_some_and(|(doc, opening, _, _)| doc == applied.checkpoint.doc() && opening == applied.checkpoint.opening())
+                && applied.checkpoint.matches_state(&app.session, applied.history_generation, applied.revision)
+        });
+        let result = save(app, &state, Some(index));
+        let appended: Vec<(usize, String)> = app
+            .session
+            .journal
+            .get(journal_start..)
+            .unwrap_or_default()
+            .iter()
+            .enumerate()
+            .map(|(offset, (id, _))| (journal_start + offset, id.clone()))
+            .collect();
+        if let Some((doc, opening, before_gen, before_rev)) = before
+            && let Some(st) = app.session.active().filter(|st| st.doc.id == doc && st.opening == opening)
+            && (st.history.generation() != before_gen || st.revision != before_rev)
+        {
+            if let Some(checkpoint) = fresh_checkpoint {
+                app.variables_rollback =
+                    Some(AppliedRollback { checkpoint, history_generation: st.history.generation(), revision: st.revision, journal_entries: appended });
+            } else if contiguous && let Some(applied) = app.variables_rollback.as_mut() {
+                applied.history_generation = st.history.generation();
+                applied.revision = st.revision;
+                applied.journal_entries.extend(appended);
+            }
+        }
+        match result {
             Ok(()) => {
                 let applied = app.session.active().map(|st| VariablesState::from_doc(&st.doc, state.page));
                 if let (Some(mut fresh), Some(dialog)) = (applied, app.framework.dialogs.get_mut::<VariablesDialog>()) {
@@ -600,13 +640,35 @@ pub(crate) fn take(app: &mut PhotocraftApp, _ctx: &egui::Context) {
             Err(error) => app.ui.status = error,
         }
     }
-    if let Some(DialogResult::Ok(answer)) = app.framework.dialogs.take::<VariablesDialog>()
-        && let Err(error) = finish(app, answer)
-    {
-        app.ui.status = error;
+    match app.framework.dialogs.take::<VariablesDialog>() {
+        Some(DialogResult::Ok(answer)) => {
+            app.variables_rollback = None;
+            if let Err(error) = finish(app, answer) {
+                app.ui.status = error;
+            }
+        }
+        Some(_) => {
+            if let Some(applied) = app.variables_rollback.take() {
+                match applied.checkpoint.restore_if_unchanged(&mut app.session, applied.history_generation, applied.revision, &applied.journal_entries) {
+                    Ok(true) => app.sync_views(),
+                    Ok(false) => {
+                        app.ui.status = tl!("Could not undo the applied data set because the document changed since Apply.").to_owned();
+                    }
+                    Err(error) => app.ui.status = error.to_string(),
+                }
+            }
+        }
+        None => {
+            if !app.framework.dialogs.is_open::<VariablesDialog>() {
+                app.variables_rollback = None;
+            }
+        }
     }
 }
 
+#[cfg(test)]
+#[path = "variables_ui/cancel_redo_tests.rs"]
+mod cancel_redo_tests;
 #[cfg(test)]
 #[path = "variables_ui/stale_variable_tests.rs"]
 mod stale_variable_tests;

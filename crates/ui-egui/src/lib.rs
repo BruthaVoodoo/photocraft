@@ -494,6 +494,8 @@ pub struct PhotocraftApp {
     pub(crate) cam_drag: Option<cam_preview::CamDrag>,
     /// Image › Apply Data Set…'s Preview: the set shown in the document (`apply_data_set_ui`).
     pub(crate) data_set_preview: panels::apply_data_set_ui::PreviewState,
+    /// Image › Variables…'s Apply rollback state so Cancel restores pre-Apply document and linear redo states (`variables_ui`).
+    pub(crate) variables_rollback: Option<panels::variables_ui::AppliedRollback>,
     /// The Brush or Pencil erase key is held this frame (`hold_keys::erase_held`, #3439).
     held_erase: bool,
     /// Whether the main window was maximized when it was last seen in Standard Screen Mode: a launch after a quit in a
