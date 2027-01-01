@@ -241,12 +241,12 @@ impl Checkpoint {
     }
 
     /// The document id this checkpoint captured.
-    pub fn doc(&self) -> photocraft_doc::DocId {
+    pub(crate) fn doc(&self) -> photocraft_doc::DocId {
         self.doc
     }
 
     /// The document opening this checkpoint captured.
-    pub fn opening(&self) -> crate::Opening {
+    pub(crate) fn opening(&self) -> crate::Opening {
         self.opening
     }
 
@@ -256,7 +256,7 @@ impl Checkpoint {
 
     /// Whether the captured document opening is still open, not locked by a background job, and
     /// still at `expected_history_gen` and `expected_revision`.
-    pub fn matches_state(&self, s: &Session, expected_history_gen: u64, expected_revision: u64) -> bool {
+    pub(crate) fn matches_state(&self, s: &Session, expected_history_gen: u64, expected_revision: u64) -> bool {
         !s.job_locks(self.doc) && self.target(s).is_some_and(|st| st.history.generation() == expected_history_gen && st.revision == expected_revision)
     }
 
@@ -295,7 +295,13 @@ impl Checkpoint {
     /// `expected_revision`. Preserves snapshots, save metadata, live history options, and any
     /// journal entries outside `journal_entries`. Returns `Ok(false)` without mutating anything
     /// if the state no longer matches.
-    pub fn restore_if_unchanged(self, s: &mut Session, expected_history_gen: u64, expected_revision: u64, journal_entries: &[(usize, String)]) -> Result<bool> {
+    pub(crate) fn restore_if_unchanged(
+        self,
+        s: &mut Session,
+        expected_history_gen: u64,
+        expected_revision: u64,
+        journal_entries: &[(usize, String)],
+    ) -> Result<bool> {
         if !self.matches_state(s, expected_history_gen, expected_revision) {
             return Ok(false);
         }

@@ -80,7 +80,7 @@ fn apply_then_cancel_restores_document_redo_states_and_drops_apply_journal() {
     assert_eq!(st.history.entries(), history_before);
     assert_eq!(st.history.past_len(), past_before);
     assert!(st.history.can_redo());
-    assert!(app.variables_rollback.is_none());
+    assert!(!app.session.variables_rollback_pending());
     let journal_after: Vec<String> = app.session.journal.iter().map(|(id, _)| id.clone()).collect();
     assert_eq!(journal_after, journal_before);
 
@@ -129,10 +129,10 @@ fn apply_then_ok_keeps_applied_changes_and_clears_rollback() {
     let dialog = open_data_sets(&mut app);
     click_apply(&mut app, 0);
     assert!(!app.session.active().unwrap().doc.layer(badge).unwrap().visible);
-    assert!(app.variables_rollback.is_some());
+    assert!(app.session.variables_rollback_pending());
 
     crate::dialogs::testing::confirm(&mut app, dialog).unwrap();
-    assert!(app.variables_rollback.is_none());
+    assert!(!app.session.variables_rollback_pending());
     let st = app.session.active().unwrap();
     assert!(!st.doc.layer(badge).unwrap().visible);
     assert_eq!(st.doc.variables.active, Some(0));

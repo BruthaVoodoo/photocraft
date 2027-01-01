@@ -281,6 +281,11 @@ pub struct Session {
     pub(crate) staged_tool_preset_brush_base: Option<(String, photocraft_paint::BrushSettings)>,
     /// Log of executed commands (for action recording and debugging).
     pub journal: Vec<(String, Value)>,
+    /// The Variables dialog's Apply rollback (`cmd::variables_cmds`), waiting across frames for its
+    /// Cancel (`image.variables.undoApply`) or its OK (`image.variables.commitApply`). It lives
+    /// here so a step that removes an earlier journal entry keeps its positions right, and so both
+    /// answers are commands automation runs exactly as the dialog does.
+    variables_rollback: Option<cmd::variables_cmds::AppliedRollback>,
     /// What each filter last ran with, by command id (#27720).
     pub(crate) last_runs: std::collections::HashMap<String, filters::LastRun>,
     /// Text layer changed by the last journal entry, for folding Type tool keystrokes.
