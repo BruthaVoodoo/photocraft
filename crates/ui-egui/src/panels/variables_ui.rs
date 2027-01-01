@@ -557,6 +557,12 @@ pub fn menu(app: &mut PhotocraftApp, id: &str, params: &Value) -> Option<Result<
         }
         _ => return None,
     };
+    // A new dialog starts with no Apply waiting: the one before it was accepted or dismissed. Only the
+    // rollback this dialog started settles here, never one an automation client began meanwhile.
+    if app.variables_apply_token != 0 {
+        let _ = app.run("image.variables.commitApply", json!({"token": app.variables_apply_token}));
+        app.variables_apply_token = 0;
+    }
     let state = app.session.active().map(|st| VariablesState::from_doc(&st.doc, page)).unwrap_or(VariablesState { page, ..Default::default() });
     let opened = app.framework.dialogs.open(VariablesDialog::new(state, layer_options(app)));
     Some(Ok(json!({"dialog": opened.value().to_string()})))
@@ -564,10 +570,15 @@ pub fn menu(app: &mut PhotocraftApp, id: &str, params: &Value) -> Option<Result<
 
 /// Saves the edited definitions and data sets as one "Edit Variables" history state, then applies
 /// `index` when given. OK adds its state even when nothing changed; an Apply that follows no edit
-/// adds only its own.
+/// adds only its own. An Apply starts the rollback on the session first (`image.variables.beginApply`),
+/// so a Cancel puts back everything this Apply did, its edited definitions included.
 fn save(app: &mut PhotocraftApp, state: &VariablesState, index: Option<usize>) -> Result<(), String> {
     let saved = app.session.active().map(|st| VariablesState::from_doc(&st.doc, state.page));
     let edited = saved.is_none_or(|saved| saved.defs != state.defs || saved.data_sets != state.data_sets);
+    if index.is_some() {
+        let began = app.run("image.variables.beginApply", json!({}))?;
+        app.variables_apply_token = began["token"].as_u64().unwrap_or(0);
+    }
     if index.is_none() || edited {
         app.run("image.variables.define", state.params())?;
     }
@@ -584,7 +595,9 @@ fn finish(app: &mut PhotocraftApp, answer: VariablesAnswer) -> Result<(), String
 }
 
 /// The dialog's result pump (a `TAKERS` row): runs a pending Apply, then the result of a closed dialog. Each call
-/// runs only the request the dialog filed since the last call, and an answer is taken once.
+/// runs only the request the dialog filed since the last call, and an answer is taken once. The rollback an
+/// Apply leaves lives on the session, and this pump settles it through the engine commands, so the CLI and the
+/// MCP server cancel an Apply exactly as the dialog does.
 pub(crate) fn take(app: &mut PhotocraftApp, _ctx: &egui::Context) {
     let pending = app.framework.dialogs.get_mut::<VariablesDialog>().and_then(|d| d.apply.take().map(|index| (index, d.state.clone())));
     if let Some((index, state)) = pending {
@@ -600,13 +613,43 @@ pub(crate) fn take(app: &mut PhotocraftApp, _ctx: &egui::Context) {
             Err(error) => app.ui.status = error,
         }
     }
-    if let Some(DialogResult::Ok(answer)) = app.framework.dialogs.take::<VariablesDialog>()
-        && let Err(error) = finish(app, answer)
-    {
-        app.ui.status = error;
+    match app.framework.dialogs.take::<VariablesDialog>() {
+        Some(DialogResult::Ok(answer)) => {
+            if app.variables_apply_token != 0 {
+                let _ = app.run("image.variables.commitApply", json!({"token": app.variables_apply_token}));
+                app.variables_apply_token = 0;
+            }
+            if let Err(error) = finish(app, answer) {
+                app.ui.status = error;
+            }
+        }
+        Some(_) => {
+            if app.variables_apply_token != 0 {
+                match app.run("image.variables.undoApply", json!({"token": app.variables_apply_token})) {
+                    Ok(outcome) if outcome["outcome"] == json!("restored") => app.sync_views(),
+                    Ok(outcome) if outcome["outcome"] == json!("refused") => {
+                        app.ui.status = tl!("Could not undo the applied data set because the document changed since Apply.").to_owned();
+                    }
+                    Ok(_) => {}
+                    Err(error) => app.ui.status = error,
+                }
+                app.variables_apply_token = 0;
+            }
+        }
+        None => {
+            // Closed without a result (a document closed under it, say): the rollback this dialog started
+            // goes with it. One an automation client began is not this dialog's to settle.
+            if !app.framework.dialogs.is_open::<VariablesDialog>() && app.variables_apply_token != 0 {
+                let _ = app.run("image.variables.commitApply", json!({"token": app.variables_apply_token}));
+                app.variables_apply_token = 0;
+            }
+        }
     }
 }
 
+#[cfg(test)]
+#[path = "variables_ui/cancel_redo_tests.rs"]
+mod cancel_redo_tests;
 #[cfg(test)]
 #[path = "variables_ui/stale_variable_tests.rs"]
 mod stale_variable_tests;

@@ -204,10 +204,11 @@ fn apply_stores_the_defaults_shown_for_a_sparse_data_set() {
     assert_eq!(history(&h)[steps + 2..], ["Apply Data Set"], "the set is complete now");
 }
 
-/// A failed request reports once; correcting it can be applied and kept when Cancel closes.
+/// A failed request reports once; correcting it applies immediately, and Cancel rolls back both attempts.
 #[test]
-fn failed_apply_can_be_corrected_without_retries_or_cancel_rollback() {
+fn failed_apply_can_be_corrected_without_retries_and_cancel_rolls_back() {
     let (dir, mut h, id) = pixel_replacement_harness();
+    let history_before = history(&h);
     let missing = json!([{"name": "Blue", "values": [{"variable": "photo", "kind": "pixels", "value": dir.path().join("missing.png")}]}]);
     set(&mut h, &id, "dataSets", missing);
     h.get_by_label("Apply").click();
@@ -226,11 +227,13 @@ fn failed_apply_can_be_corrected_without_retries_or_cancel_rollback() {
     set(&mut h, &id, "dataSets", json!([blue_row(&dir, "Blue")]));
     h.get_by_label("Apply").click();
     h.run_steps(3);
+    assert!(h.state().dialog_open(), "Apply leaves the editor open");
+    assert_eq!(read_pixel(&mut h), json!([0.0, 0.0, 1.0, 1.0]));
+
     cancel(&mut h, &id);
     assert!(!h.state().dialog_open());
-    assert_eq!(read_pixel(&mut h), json!([0.0, 0.0, 1.0, 1.0]));
-    h.state_mut().run("edit.undo", json!({})).unwrap();
     assert_eq!(read_pixel(&mut h), json!([1.0, 1.0, 1.0, 1.0]));
+    assert_eq!(history(&h), history_before);
 }
 
 /// `ui.dialog.set` takes only values the typed state holds: a malformed one is refused and the dialog keeps its state.

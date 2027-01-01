@@ -14,6 +14,7 @@ use photocraft_doc::{DataSet, DataValue, Document, Layer, LayerContent, LayerId,
 use photocraft_geom::{Affine, Rect};
 use serde_json::{Value, json};
 
+use crate::cmd::analysis_cmds::Checkpoint;
 use crate::commands::CommandSpec;
 use crate::{EngineError, Result, Session};
 
@@ -178,6 +179,14 @@ fn drop_values_of(vars: &mut Variables, mut gone: HashSet<String>) {
 // --------------------------------------------------------------------------- commands
 
 fn define(s: &mut Session, p: &Value) -> Result<Value> {
+    let result = define_once(s, p);
+    if result.is_err() {
+        s.end_apply_step();
+    }
+    result
+}
+
+fn define_once(s: &mut Session, p: &Value) -> Result<Value> {
     let defs_in = p.get("defs").and_then(Value::as_array).ok_or_else(|| bad("image.variables.define", "need `defs`"))?;
     let doc = s.active().ok_or(EngineError::NoDocument)?.doc.clone();
     let mut defs = Vec::with_capacity(defs_in.len());
@@ -397,7 +406,129 @@ fn authorize_pixel_paths(s: &Session, set: &DataSet) -> Result<()> {
     Ok(())
 }
 
+/// The Variables dialog's Apply rollback, waiting across frames for its Cancel or its OK: the
+/// checkpoint to put back, the history generation and revision the Apply left, and the journal
+/// positions of the Apply's own steps. It lives on the [`Session`], not on the panel, so
+/// [`Session::journal_entry_removed`] keeps those positions right when a type or filter step
+/// removes an earlier entry, and so an Apply, its Cancel and its OK are engine commands
+/// (`image.variables.beginApply`, `image.variables.undoApply`, `image.variables.commitApply`)
+/// that automation runs exactly as the dialog does.
+pub(crate) struct AppliedRollback {
+    checkpoint: Checkpoint,
+    history_generation: u64,
+    revision: u64,
+    journal_entries: Vec<(usize, String)>,
+    /// An Apply is in flight and its steps feed this rollback: `Some(true)` while the dialog's
+    /// Apply still restores to this checkpoint, `Some(false)` when the document moved before it
+    /// began, so nothing more is added and a Cancel refuses.
+    open: Option<bool>,
+    /// Who started this Apply. Cancel and OK name it, so a dialog in the app never settles a
+    /// rollback an automation client started on the same session, nor the other way round.
+    token: u64,
+}
+
+impl AppliedRollback {
+    /// Keeps the Apply's journal positions right when the entry at `at` goes out earlier: every
+    /// position after it moves down one, and a position that named that very entry is gone. The
+    /// session can remove an entry between Apply and Cancel (a filter step or a type edit folds its
+    /// own), and without this the stale positions would leave the Apply's steps behind — or, with
+    /// commands that repeat, remove a step that is not the Apply's.
+    pub(crate) fn journal_entry_removed(&mut self, at: usize) {
+        self.journal_entries.retain_mut(|(position, _)| {
+            if *position == at {
+                return false;
+            }
+            if *position > at {
+                *position -= 1;
+            }
+            true
+        });
+    }
+}
+
+impl Session {
+    /// Whether the Variables dialog's Apply is waiting for its Cancel or its OK
+    /// (`image.variables.undoApply`, `image.variables.commitApply`).
+    pub fn variables_rollback_pending(&self) -> bool {
+        self.variables_rollback.is_some()
+    }
+
+    /// A step of a dialog Apply failed and the Apply ends here: the rollback takes the state the
+    /// failure left — a refused Apply still adds a history state that changes nothing (#14499,
+    /// #14500) — and stops taking steps, so a later command is not part of what a Cancel puts back.
+    pub(crate) fn end_apply_step(&mut self) {
+        self.note_apply_step("", None);
+        if let Some(applied) = self.variables_rollback.as_mut() {
+            applied.open = None;
+        }
+    }
+
+    /// After a step of a dialog Apply ran, or a command ran while its window was open: the pending
+    /// rollback takes the state the step left and the position of the journal entry it added
+    /// (`None` when it added none). The Apply's own apply step closes the window, so a command that
+    /// runs after the Apply (a snapshot, a type edit) is not part of what a Cancel puts back.
+    pub(crate) fn note_apply_step(&mut self, id: &str, entry: Option<(usize, String)>) {
+        let state = self.active().map(|st| (st.doc.id, st.opening, st.history.generation(), st.revision));
+        let Some(applied) = self.variables_rollback.as_mut() else { return };
+        if applied.open == Some(true)
+            && let Some((doc, opening, generation, revision)) = state
+            && applied.checkpoint.doc() == doc
+            && applied.checkpoint.opening() == opening
+        {
+            applied.history_generation = generation;
+            applied.revision = revision;
+            if let Some(entry) = entry {
+                applied.journal_entries.push(entry);
+            }
+        }
+        if id == APPLY_COMMAND {
+            applied.open = None;
+        }
+    }
+}
+
+/// The command whose step ends a dialog Apply: after it the rollback no longer takes anything.
+const APPLY_COMMAND: &str = "image.applyDataSet";
+
+/// Starts the Variables dialog's Apply rollback, or continues one whose document has not moved
+/// since: the checkpoint an Apply puts back, and the state and journal positions its steps add.
+/// `contiguous` is false when an earlier Apply left a rollback the document has since moved away
+/// from; that Apply's Cancel then refuses rather than put back an older document.
+fn begin_apply(s: &mut Session) -> Result<Value> {
+    let Some((doc, opening, generation, revision)) = s.active().map(|st| (st.doc.id, st.opening, st.history.generation(), st.revision)) else {
+        return Ok(json!({"started": false, "contiguous": false, "token": null}));
+    };
+    if s.variables_rollback.is_some() {
+        let (contiguous, token) = {
+            let Some(pending) = s.variables_rollback.as_ref() else { return Ok(json!({"started": false, "contiguous": false, "token": null})) };
+            (
+                pending.checkpoint.doc() == doc
+                    && pending.checkpoint.opening() == opening
+                    && pending.checkpoint.matches_state(s, pending.history_generation, pending.revision),
+                pending.token,
+            )
+        };
+        if let Some(pending) = s.variables_rollback.as_mut() {
+            pending.open = Some(contiguous);
+        }
+        return Ok(json!({"started": false, "contiguous": contiguous, "token": token}));
+    }
+    let checkpoint = Checkpoint::of(s)?;
+    s.next_apply_token += 1;
+    let token = s.next_apply_token;
+    s.variables_rollback = Some(AppliedRollback { checkpoint, history_generation: generation, revision, journal_entries: Vec::new(), open: Some(true), token });
+    Ok(json!({"started": true, "contiguous": true, "token": token}))
+}
+
 fn apply_data_set(s: &mut Session, p: &Value) -> Result<Value> {
+    let result = apply_data_set_once(s, p);
+    if result.is_err() {
+        s.end_apply_step();
+    }
+    result
+}
+
+fn apply_data_set_once(s: &mut Session, p: &Value) -> Result<Value> {
     let (set, idx) = resolve_set(s, p, "image.applyDataSet")?;
     let vars = s.active().ok_or(EngineError::NoDocument)?.doc.variables.clone();
     authorize_pixel_paths(s, &set)?;
@@ -421,6 +552,39 @@ fn apply_data_set(s: &mut Session, p: &Value) -> Result<Value> {
     }
     set_vars(s, |v| v.active = Some(idx))?;
     Ok(json!({"applied": set.name, "index": idx}))
+}
+
+/// The rollback a settle call names: the token `image.variables.beginApply` returned, or any when
+/// the caller gives none. A token that is not the pending one settles nothing, so a dialog in the
+/// app and an automation client on the same session keep their own rollbacks apart.
+fn settles(applied: &AppliedRollback, p: &Value) -> bool {
+    match p.get("token").and_then(Value::as_u64) {
+        Some(token) => applied.token == token,
+        None => true,
+    }
+}
+
+/// Puts the document and its history back as the Variables dialog's Apply found them, when the
+/// document has not moved since, and drops the rollback either way: the dialog was cancelled.
+/// `outcome` is `restored`, `refused` (the document changed since Apply, so nothing was touched)
+/// or `none` (nothing was applied, or the token is not the pending Apply's).
+fn undo_apply(s: &mut Session, p: &Value) -> Result<Value> {
+    if !s.variables_rollback.as_ref().is_some_and(|applied| settles(applied, p)) {
+        return Ok(json!({"outcome": "none"}));
+    }
+    let Some(applied) = s.variables_rollback.take() else { return Ok(json!({"outcome": "none"})) };
+    let AppliedRollback { checkpoint, history_generation, revision, journal_entries, .. } = applied;
+    let restored = checkpoint.restore_if_unchanged(s, history_generation, revision, &journal_entries)?;
+    Ok(json!({"outcome": if restored { "restored" } else { "refused" }}))
+}
+
+/// Drops the Variables dialog's Apply rollback without touching the document: the dialog was
+/// accepted, so the applied data set and its history stay.
+fn commit_apply(s: &mut Session, p: &Value) -> Result<Value> {
+    if !s.variables_rollback.as_ref().is_some_and(|applied| settles(applied, p)) {
+        return Ok(json!({"dropped": false}));
+    }
+    Ok(json!({"dropped": s.variables_rollback.take().is_some()}))
 }
 
 /// The document as `image.applyDataSet {"index": index}` would leave it, built without touching the
@@ -1248,14 +1412,46 @@ pub fn specs() -> Vec<CommandSpec> {
             "{dataSets:[{name, values:[{variable, kind:visibility|text|pixels, value}]}], append?} → {defs,dataSets,active}: one history step",
             |s, p| data_sets(s, p)
         ),
+        CommandSpec {
+            id: "image.variables.beginApply",
+            label: "Begin Applied Data Set",
+            menu: &[],
+            shortcut: None,
+            // Kept out of the journal: what a recording replays is the Apply, not the bookkeeping
+            // that makes its Cancel possible.
+            journal: false,
+            params: "{} → {started, contiguous, token}: the Variables dialog starts an Apply's rollback, the checkpoint image.variables.undoApply puts back, and the token that settles it",
+            enabled: |_| Ok(()),
+            run: |s, _| begin_apply(s),
+        },
         spec!(
             "image.applyDataSet",
             "Apply Data Set…",
             &["Image"],
-            "{name|index} → {applied, index}: sets layer visibility/text/pixels from the data set (one history step)",
+            "{name|index} → {applied, index}: sets layer visibility/text/pixels from the data set (one history step); the Apply stays cancellable until image.variables.commitApply",
             has_data_sets,
             |s, p| apply_data_set(s, p)
         ),
+        CommandSpec {
+            id: "image.variables.undoApply",
+            label: "Undo Applied Data Set",
+            menu: &[],
+            shortcut: None,
+            journal: false,
+            params: "{token?:int} → {outcome: restored|refused|none}: puts the document and its history back as the Variables dialog's last Apply found them, when the document has not moved since; a refusal touches nothing; with `token`, only that Apply's rollback settles",
+            enabled: |_| Ok(()),
+            run: |s, p| undo_apply(s, p),
+        },
+        CommandSpec {
+            id: "image.variables.commitApply",
+            label: "Keep Applied Data Set",
+            menu: &[],
+            shortcut: None,
+            journal: false,
+            params: "{token?:int} → {dropped}: keeps the applied data set and forgets that the Variables dialog could have cancelled it; with `token`, only that Apply's rollback drops",
+            enabled: |_| Ok(()),
+            run: |s, p| commit_apply(s, p),
+        },
         spec!(
             "file.import.variableDataSets",
             "Variable Data Sets…",

@@ -492,6 +492,10 @@ pub struct PhotocraftApp {
     pub(crate) cam_preview: Option<cam_preview::CamPreview>,
     /// Content-Aware Move drag: the document with a copy of the selected pixels at the pointer (`cam_preview`).
     pub(crate) cam_drag: Option<cam_preview::CamDrag>,
+    /// The token `image.variables.beginApply` gave the Variables dialog's waiting Apply (`variables_ui`):
+    /// 0 when none waits. The rollback itself lives on the session; this only names the one this
+    /// dialog started, so its Cancel, OK and close settle no other client's rollback.
+    pub(crate) variables_apply_token: u64,
     /// Image › Apply Data Set…'s Preview: the set shown in the document (`apply_data_set_ui`).
     pub(crate) data_set_preview: panels::apply_data_set_ui::PreviewState,
     /// The Brush or Pencil erase key is held this frame (`hold_keys::erase_held`, #3439).

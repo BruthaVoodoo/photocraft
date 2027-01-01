@@ -916,3 +916,156 @@ fn data_sets_as_files_ignores_other_formats_save_params() {
         .unwrap();
     assert_eq!(ok["files"], json!([format!("{dir}/Data Set 1.psd")]));
 }
+
+/// The Variables dialog's Apply the way the dialog runs it: `image.variables.beginApply`, the
+/// edited definitions when any, then `image.applyDataSet`.
+fn apply_as_the_dialog_does(s: &mut Session, index: usize) {
+    s.execute("image.variables.beginApply", json!({})).unwrap();
+    s.execute("image.applyDataSet", json!({"index": index})).unwrap();
+}
+
+/// A visibility variable on `badge` with two data sets, and a linear history holding a redo state
+/// the Apply discards (ticket #8's steps to reproduce).
+fn session_ready_to_apply() -> (Session, LayerId) {
+    let (mut s, _photo, badge, _title) = session();
+    s.execute(
+        "image.variables.define",
+        json!({
+            "defs": [{"name": "show", "layer": badge.0, "type": "visibility"}],
+            "dataSets": [
+                {"name": "Hidden", "values": [{"variable": "show", "kind": "visibility", "value": false}]},
+                {"name": "Shown", "values": [{"variable": "show", "kind": "visibility", "value": true}]},
+            ],
+        }),
+    )
+    .unwrap();
+    s.edit("First", |doc, _| {
+        doc.layer_mut(badge).unwrap().opacity = 0.75;
+        Ok(())
+    })
+    .unwrap();
+    s.edit("Second", |doc, _| {
+        doc.layer_mut(badge).unwrap().opacity = 0.25;
+        Ok(())
+    })
+    .unwrap();
+    assert!(s.undo());
+    (s, badge)
+}
+
+#[test]
+fn undo_apply_puts_the_document_and_the_apply_journal_back() {
+    let (mut s, badge) = session_ready_to_apply();
+    let journal_before: Vec<String> = s.journal.iter().map(|(id, _)| id.clone()).collect();
+    assert!(s.active().unwrap().history.can_redo(), "the redo state the Apply would discard");
+
+    apply_as_the_dialog_does(&mut s, 0);
+    assert!(!doc(&s).layer(badge).unwrap().visible, "the set applied");
+    assert!(!s.active().unwrap().history.can_redo(), "linear Apply discarded the redo");
+
+    let outcome = s.execute("image.variables.undoApply", json!({})).unwrap();
+    assert_eq!(outcome["outcome"], json!("restored"));
+    assert!(!s.variables_rollback_pending());
+    let st = s.active().unwrap();
+    assert!(st.doc.layer(badge).unwrap().visible);
+    assert_eq!(st.doc.layer(badge).unwrap().opacity, 0.75);
+    assert!(st.history.can_redo(), "Cancel brought the redo state back");
+    let journal_after: Vec<String> = s.journal.iter().map(|(id, _)| id.clone()).collect();
+    assert_eq!(journal_after, journal_before, "the Apply's journal entry went with the rollback");
+}
+
+#[test]
+fn an_entry_removed_while_the_apply_waits_keeps_the_rollbacks_positions_right() {
+    let (mut s, badge) = session_ready_to_apply();
+    apply_as_the_dialog_does(&mut s, 0);
+    assert!(s.variables_rollback_pending());
+
+    // A filter step and a type edit remove an earlier journal entry while the dialog waits
+    // (filters/one_step.rs, cmd/type_edit_steps.rs): the Apply's positions must move with the
+    // journal, or Cancel leaves the Apply's step behind.
+    let earlier = 0;
+    s.journal.remove(earlier);
+    s.journal_entry_removed(earlier);
+
+    let outcome = s.execute("image.variables.undoApply", json!({})).unwrap();
+    assert_eq!(outcome["outcome"], json!("restored"));
+    assert!(doc(&s).layer(badge).unwrap().visible);
+    assert!(!s.journal.iter().any(|(id, _)| id == "image.applyDataSet"), "the Apply's entry is still in the journal");
+}
+
+#[test]
+fn undo_apply_refuses_an_edit_made_after_the_apply_and_commit_apply_keeps_the_set() {
+    let (mut s, badge) = session_ready_to_apply();
+    apply_as_the_dialog_does(&mut s, 0);
+
+    // An edit after Apply: Cancel must not put back a document that predates it.
+    s.edit("After Apply", |doc, _| {
+        doc.layer_mut(badge).unwrap().opacity = 0.1;
+        Ok(())
+    })
+    .unwrap();
+    let refused = s.execute("image.variables.undoApply", json!({})).unwrap();
+    assert_eq!(refused["outcome"], json!("refused"));
+    assert_eq!(doc(&s).layer(badge).unwrap().opacity, 0.1);
+    assert!(!doc(&s).layer(badge).unwrap().visible, "the applied set stays");
+    assert!(!s.variables_rollback_pending());
+    assert_eq!(s.execute("image.variables.undoApply", json!({})).unwrap()["outcome"], json!("none"));
+
+    // OK keeps the applied set and forgets the rollback.
+    apply_as_the_dialog_does(&mut s, 1);
+    assert!(doc(&s).layer(badge).unwrap().visible);
+    let committed = s.execute("image.variables.commitApply", json!({})).unwrap();
+    assert_eq!(committed["dropped"], json!(true));
+    assert!(!s.variables_rollback_pending());
+    assert!(doc(&s).layer(badge).unwrap().visible, "the applied set stays");
+    assert_eq!(s.execute("image.variables.commitApply", json!({})).unwrap()["dropped"], json!(false));
+}
+
+#[test]
+fn a_failed_apply_ends_its_step_and_cancel_still_puts_the_pre_apply_state_back() {
+    // Locked text: the Apply adds a history state that changes nothing and is refused (#14499).
+    let (mut s, _photo, _badge, title) = session();
+    s.execute(
+        "image.variables.define",
+        json!({
+            "defs": [{"name": "headline", "layer": title.0, "type": "textReplacement"}],
+            "dataSets": [{"name": "Hello", "values": [{"variable": "headline", "kind": "text", "value": "Hello"}]}],
+        }),
+    )
+    .unwrap();
+    s.edit("lock", |doc, _| {
+        doc.layer_mut(title).unwrap().locks.all = true;
+        Ok(())
+    })
+    .unwrap();
+    s.execute("image.variables.beginApply", json!({})).unwrap();
+    assert!(s.execute("image.applyDataSet", json!({"name": "Hello"})).is_err());
+    assert!(s.variables_rollback_pending());
+
+    // A journaled command after the failed Apply is not the Apply's: its entry must survive Cancel.
+    s.execute("history.newSnapshot", json!({"name": "Between"})).unwrap();
+    assert!(s.journal.iter().any(|(id, _)| id == "history.newSnapshot"), "the snapshot is journaled");
+    let outcome = s.execute("image.variables.undoApply", json!({})).unwrap();
+    assert_eq!(outcome["outcome"], json!("restored"), "the failed Apply's step ended, so Cancel still restores");
+    assert!(s.journal.iter().any(|(id, _)| id == "history.newSnapshot"), "a command after the failed Apply is not the Apply's");
+    assert_eq!(text_of(&s, title), "Old");
+    assert!(!s.variables_rollback_pending());
+}
+
+#[test]
+fn another_clients_token_settles_nothing() {
+    let (mut s, badge) = session_ready_to_apply();
+    let began = s.execute("image.variables.beginApply", json!({})).unwrap();
+    let token = began["token"].as_u64().unwrap();
+    assert_eq!(began["started"], json!(true));
+    s.execute("image.applyDataSet", json!({"index": 0})).unwrap();
+
+    assert_eq!(s.execute("image.variables.commitApply", json!({"token": token + 1})).unwrap()["dropped"], json!(false));
+    assert_eq!(s.execute("image.variables.undoApply", json!({"token": token + 1})).unwrap()["outcome"], json!("none"));
+    assert!(s.variables_rollback_pending(), "a foreign token settles nothing");
+    assert!(!doc(&s).layer(badge).unwrap().visible, "the applied set stays");
+
+    assert_eq!(s.execute("image.variables.undoApply", json!({"token": token})).unwrap()["outcome"], json!("restored"));
+    assert!(!s.variables_rollback_pending());
+    assert!(doc(&s).layer(badge).unwrap().visible);
+}

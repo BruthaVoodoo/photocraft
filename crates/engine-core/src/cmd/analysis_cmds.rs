@@ -188,6 +188,8 @@ fn set_quiet(s: &mut Session, f: impl FnOnce(&mut Document)) -> Result<()> {
 /// targets, coalescing, view state a step may move, and the journal, so an action being recorded
 /// does not replay an edit that was taken back.
 pub struct Checkpoint {
+    doc: photocraft_doc::DocId,
+    opening: crate::Opening,
     before: Arc<Document>,
     history: crate::symmetry_cmds::SavedHistory,
     prior: photocraft_ops::LayerTarget,
@@ -195,6 +197,8 @@ pub struct Checkpoint {
     channel_view: crate::channel_cmds::ChannelView,
     coalesce: Option<String>,
     was_clean: bool,
+    saved_revision: u64,
+    saved_path: Option<String>,
     journal: usize,
     samplers: Vec<[f64; 2]>,
     sampler_ids: Vec<u32>,
@@ -207,6 +211,8 @@ impl Checkpoint {
     pub fn of(s: &Session) -> Result<Self> {
         let st = s.active().ok_or(EngineError::NoDocument)?;
         Ok(Self {
+            doc: st.doc.id,
+            opening: st.opening,
             before: st.doc.clone(),
             // The history comes back whole, with the symmetry its states keep: the inner steps can
             // evict or discard states that come back with it.
@@ -218,6 +224,8 @@ impl Checkpoint {
             channel_view: st.channel_view.clone(),
             coalesce: st.coalesce.clone(),
             was_clean: st.at_saved_revision(),
+            saved_revision: st.saved_revision,
+            saved_path: st.path.clone(),
             journal: s.journal.len(),
             // Color Sampler points are view state a step may move (crop, rotation): roll them back
             // too, so a failed second step can't leave them pinned to pixels the restored document
@@ -230,6 +238,26 @@ impl Checkpoint {
             // taken back with it, or the layer would follow its text in the middle of its first edit.
             provisional_names: st.provisional_names.clone(),
         })
+    }
+
+    /// The document id this checkpoint captured.
+    pub(crate) fn doc(&self) -> photocraft_doc::DocId {
+        self.doc
+    }
+
+    /// The document opening this checkpoint captured.
+    pub(crate) fn opening(&self) -> crate::Opening {
+        self.opening
+    }
+
+    fn target<'a>(&self, s: &'a Session) -> Option<&'a crate::DocState> {
+        s.documents().iter().map(|st| &**st).find(|st| st.doc.id == self.doc && st.opening == self.opening)
+    }
+
+    /// Whether the captured document opening is still open, not locked by a background job, and
+    /// still at `expected_history_gen` and `expected_revision`.
+    pub(crate) fn matches_state(&self, s: &Session, expected_history_gen: u64, expected_revision: u64) -> bool {
+        !s.job_locks(self.doc) && self.target(s).is_some_and(|st| st.history.generation() == expected_history_gen && st.revision == expected_revision)
     }
 
     /// Puts the document back as [`Self::of`] found it.
@@ -260,6 +288,79 @@ impl Checkpoint {
         // The app-wide tool colours/mask mode follow the restored channel target.
         s.sync_tools_mask_target();
         Ok(())
+    }
+
+    /// Restores the checkpointed document and history across frames only when the captured
+    /// document opening is still open, unlocked, and at `expected_history_gen` and
+    /// `expected_revision`. Preserves snapshots, save metadata, live history options, and any
+    /// journal entries outside `journal_entries`. Returns `Ok(false)` without mutating anything
+    /// if the state no longer matches.
+    pub(crate) fn restore_if_unchanged(
+        self,
+        s: &mut Session,
+        expected_history_gen: u64,
+        expected_revision: u64,
+        journal_entries: &[(usize, String)],
+    ) -> Result<bool> {
+        if !self.matches_state(s, expected_history_gen, expected_revision) {
+            return Ok(false);
+        }
+        let is_active = s.active().is_some_and(|st| st.doc.id == self.doc && st.opening == self.opening);
+        let layer_before = s.active_layer_stamp();
+        let Some(st) = s.docs.iter_mut().find(|st| st.doc.id == self.doc && st.opening == self.opening).map(|st| &mut **st) else {
+            return Ok(false);
+        };
+        let mut restored = self.before;
+        // A Save / Save As made while the dialog was open changed file identity outside history.
+        st.keep_file_identity(&mut restored);
+        let mut saved_history = self.history;
+        let limits_changed = (st.history.max_states, st.history.max_bytes) != (saved_history.history.max_states, saved_history.history.max_bytes);
+        saved_history.history.max_states = st.history.max_states;
+        saved_history.history.max_bytes = st.history.max_bytes;
+        saved_history.history.non_linear = st.history.non_linear;
+        // Keep ids consumed since the checkpoint reserved so removed states never collide with later ones.
+        saved_history.history.reserve_ids_from(&st.history);
+        saved_history.history.keep_watch_from(&st.history);
+        saved_history.restore(st);
+        let replaced = std::mem::replace(st.doc_mut(), restored);
+        if limits_changed {
+            st.trim_history();
+        }
+        st.set_active_layer(self.prior.active);
+        *st.selection_mut() = self.prior.selected;
+        st.layer_anchor = self.anchor;
+        st.channel_view = self.channel_view;
+        st.coalesce = self.coalesce;
+        st.set_samplers(self.samplers, self.sampler_ids);
+        st.symmetry = self.symmetry;
+        st.last_symmetry = self.last_symmetry;
+        st.provisional_names = self.provisional_names;
+        let saved_since = st.saved_revision != self.saved_revision || st.path != self.saved_path;
+        let keep_clean = !saved_since && self.was_clean;
+        let damage = crate::damage::step_damage(&replaced, &st.doc);
+        if damage == Some(Rect::EMPTY) {
+            st.bump_view_revision(keep_clean);
+        } else {
+            st.bump_revision(keep_clean);
+            st.last_damage = damage;
+            st.record_damage();
+            st.pixel_revision += 1;
+        }
+        s.note_layer_change(layer_before);
+        s.sync_mask_overlays();
+        if is_active {
+            s.sync_tools_mask_target();
+        }
+        let mut entries: Vec<(usize, &str)> = journal_entries.iter().map(|(at, id)| (*at, id.as_str())).collect();
+        entries.sort_by_key(|a| std::cmp::Reverse(a.0));
+        entries.dedup_by_key(|(at, _)| *at);
+        for (at, cmd_id) in entries {
+            if s.journal.get(at).is_some_and(|(id, _)| id == cmd_id) {
+                s.journal.remove(at);
+                s.journal_entry_removed(at);
+            }
+        }
+        Ok(true)
     }
 }
 
@@ -2088,6 +2189,9 @@ mod scale_marker_names_tests;
 #[cfg(test)]
 mod scale_marker_selection_tests;
 
+#[cfg(test)]
+#[path = "analysis_cmds/checkpoint_restore_tests.rs"]
+mod checkpoint_restore_tests;
 #[cfg(test)]
 #[path = "analysis_cmds/grayscale_density_tests.rs"]
 mod grayscale_density_tests;

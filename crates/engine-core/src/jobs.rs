@@ -1911,6 +1911,9 @@ impl Session {
     /// Keeps every place that names a journal entry by its position right after the entry at `at` went out.
     pub(crate) fn journal_entry_removed(&mut self, at: usize) {
         crate::type_edit_steps::shift_folded(self, at, false);
+        if let Some(applied) = self.variables_rollback.as_mut() {
+            applied.journal_entry_removed(at);
+        }
         let marks = self.recording.target.iter_mut().map(|(start, _)| start);
         let files = self.recording.script_files.iter_mut().flat_map(|(start, end)| std::iter::once(start).chain(end));
         for position in marks.chain(files).filter(|position| **position > at) {
@@ -2632,6 +2635,9 @@ impl Session {
             crate::filters::remember_halftone_values(self, &params);
         }
         if !journal || crate::actions_record::keeps_nothing(id, &params) {
+            // A step of a dialog Apply that leaves the journal alone still ends where it left the
+            // document, and the apply step closes the rollback's window even with no entry.
+            self.note_apply_step(id, None);
             return;
         }
         // Clear Smart Filters refused by Lock All left the document as it was: replayed on an unlocked smart object,
@@ -2671,6 +2677,14 @@ impl Session {
         if journaled.is_err() && self.journal.len() == journaled_from {
             self.journal.push((id.to_string(), ran_with));
         }
+        // A step of a dialog Apply: the rollback keeps the position of the entry it just added,
+        // and only when it added one (a coalesced or folded step adds none).
+        let added = if self.journal.len() > journaled_from {
+            self.journal.len().checked_sub(1).and_then(|at| self.journal.get(at).map(|(entry, _)| (at, entry.clone())))
+        } else {
+            None
+        };
+        self.note_apply_step(id, added);
     }
 
     /// Apply (or report the failure of) a job whose worker has delivered `r`.

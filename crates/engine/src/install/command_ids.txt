@@ -1101,6 +1101,9 @@ file.import.wiaSupport
 layer.rasterize.layerStyle
 image.variables.define
 image.variables.dataSets
+image.variables.beginApply
+image.variables.undoApply
+image.variables.commitApply
 image.applyDataSet
 file.import.variableDataSets
 file.export.dataSetsAsFiles
