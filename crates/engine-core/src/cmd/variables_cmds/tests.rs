@@ -1020,3 +1020,52 @@ fn undo_apply_refuses_an_edit_made_after_the_apply_and_commit_apply_keeps_the_se
     assert!(doc(&s).layer(badge).unwrap().visible, "the applied set stays");
     assert_eq!(s.execute("image.variables.commitApply", json!({})).unwrap()["dropped"], json!(false));
 }
+
+#[test]
+fn a_failed_apply_ends_its_step_and_cancel_still_puts_the_pre_apply_state_back() {
+    // Locked text: the Apply adds a history state that changes nothing and is refused (#14499).
+    let (mut s, _photo, _badge, title) = session();
+    s.execute(
+        "image.variables.define",
+        json!({
+            "defs": [{"name": "headline", "layer": title.0, "type": "textReplacement"}],
+            "dataSets": [{"name": "Hello", "values": [{"variable": "headline", "kind": "text", "value": "Hello"}]}],
+        }),
+    )
+    .unwrap();
+    s.edit("lock", |doc, _| {
+        doc.layer_mut(title).unwrap().locks.all = true;
+        Ok(())
+    })
+    .unwrap();
+    s.execute("image.variables.beginApply", json!({})).unwrap();
+    assert!(s.execute("image.applyDataSet", json!({"name": "Hello"})).is_err());
+    assert!(s.variables_rollback_pending());
+
+    // A journaled command after the failed Apply is not the Apply's: its entry must survive Cancel.
+    s.execute("history.newSnapshot", json!({"name": "Between"})).unwrap();
+    assert!(s.journal.iter().any(|(id, _)| id == "history.newSnapshot"), "the snapshot is journaled");
+    let outcome = s.execute("image.variables.undoApply", json!({})).unwrap();
+    assert_eq!(outcome["outcome"], json!("restored"), "the failed Apply's step ended, so Cancel still restores");
+    assert!(s.journal.iter().any(|(id, _)| id == "history.newSnapshot"), "a command after the failed Apply is not the Apply's");
+    assert_eq!(text_of(&s, title), "Old");
+    assert!(!s.variables_rollback_pending());
+}
+
+#[test]
+fn another_clients_token_settles_nothing() {
+    let (mut s, badge) = session_ready_to_apply();
+    let began = s.execute("image.variables.beginApply", json!({})).unwrap();
+    let token = began["token"].as_u64().unwrap();
+    assert_eq!(began["started"], json!(true));
+    s.execute("image.applyDataSet", json!({"index": 0})).unwrap();
+
+    assert_eq!(s.execute("image.variables.commitApply", json!({"token": token + 1})).unwrap()["dropped"], json!(false));
+    assert_eq!(s.execute("image.variables.undoApply", json!({"token": token + 1})).unwrap()["outcome"], json!("none"));
+    assert!(s.variables_rollback_pending(), "a foreign token settles nothing");
+    assert!(!doc(&s).layer(badge).unwrap().visible, "the applied set stays");
+
+    assert_eq!(s.execute("image.variables.undoApply", json!({"token": token})).unwrap()["outcome"], json!("restored"));
+    assert!(!s.variables_rollback_pending());
+    assert!(doc(&s).layer(badge).unwrap().visible);
+}

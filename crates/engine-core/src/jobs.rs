@@ -2677,8 +2677,13 @@ impl Session {
         if journaled.is_err() && self.journal.len() == journaled_from {
             self.journal.push((id.to_string(), ran_with));
         }
-        // A step of a dialog Apply: the rollback keeps the position of the entry it just added.
-        let added = self.journal.len().checked_sub(1).and_then(|at| self.journal.get(at).map(|(entry, _)| (at, entry.clone())));
+        // A step of a dialog Apply: the rollback keeps the position of the entry it just added,
+        // and only when it added one (a coalesced or folded step adds none).
+        let added = if self.journal.len() > journaled_from {
+            self.journal.len().checked_sub(1).and_then(|at| self.journal.get(at).map(|(entry, _)| (at, entry.clone())))
+        } else {
+            None
+        };
         self.note_apply_step(id, added);
     }
 

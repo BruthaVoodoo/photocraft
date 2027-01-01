@@ -286,6 +286,9 @@ pub struct Session {
     /// here so a step that removes an earlier journal entry keeps its positions right, and so both
     /// answers are commands automation runs exactly as the dialog does.
     variables_rollback: Option<cmd::variables_cmds::AppliedRollback>,
+    /// The last token `image.variables.beginApply` gave a rollback: the dialog in the app and an
+    /// automation client each settle only the rollback they started.
+    next_apply_token: u64,
     /// What each filter last ran with, by command id (#27720).
     pub(crate) last_runs: std::collections::HashMap<String, filters::LastRun>,
     /// Text layer changed by the last journal entry, for folding Type tool keystrokes.

@@ -557,9 +557,11 @@ pub fn menu(app: &mut PhotocraftApp, id: &str, params: &Value) -> Option<Result<
         }
         _ => return None,
     };
-    // A new dialog starts with no Apply waiting: the one before it was accepted or dismissed.
-    if app.session.variables_rollback_pending() {
-        let _ = app.run("image.variables.commitApply", json!({}));
+    // A new dialog starts with no Apply waiting: the one before it was accepted or dismissed. Only the
+    // rollback this dialog started settles here, never one an automation client began meanwhile.
+    if app.variables_apply_token != 0 {
+        let _ = app.run("image.variables.commitApply", json!({"token": app.variables_apply_token}));
+        app.variables_apply_token = 0;
     }
     let state = app.session.active().map(|st| VariablesState::from_doc(&st.doc, page)).unwrap_or(VariablesState { page, ..Default::default() });
     let opened = app.framework.dialogs.open(VariablesDialog::new(state, layer_options(app)));
@@ -573,8 +575,9 @@ pub fn menu(app: &mut PhotocraftApp, id: &str, params: &Value) -> Option<Result<
 fn save(app: &mut PhotocraftApp, state: &VariablesState, index: Option<usize>) -> Result<(), String> {
     let saved = app.session.active().map(|st| VariablesState::from_doc(&st.doc, state.page));
     let edited = saved.is_none_or(|saved| saved.defs != state.defs || saved.data_sets != state.data_sets);
-    if let Some(_index) = index {
-        app.run("image.variables.beginApply", json!({}))?;
+    if index.is_some() {
+        let began = app.run("image.variables.beginApply", json!({}))?;
+        app.variables_apply_token = began["token"].as_u64().unwrap_or(0);
     }
     if index.is_none() || edited {
         app.run("image.variables.define", state.params())?;
@@ -612,16 +615,17 @@ pub(crate) fn take(app: &mut PhotocraftApp, _ctx: &egui::Context) {
     }
     match app.framework.dialogs.take::<VariablesDialog>() {
         Some(DialogResult::Ok(answer)) => {
-            if app.session.variables_rollback_pending() {
-                let _ = app.run("image.variables.commitApply", json!({}));
+            if app.variables_apply_token != 0 {
+                let _ = app.run("image.variables.commitApply", json!({"token": app.variables_apply_token}));
+                app.variables_apply_token = 0;
             }
             if let Err(error) = finish(app, answer) {
                 app.ui.status = error;
             }
         }
         Some(_) => {
-            if app.session.variables_rollback_pending() {
-                match app.run("image.variables.undoApply", json!({})) {
+            if app.variables_apply_token != 0 {
+                match app.run("image.variables.undoApply", json!({"token": app.variables_apply_token})) {
                     Ok(outcome) if outcome["outcome"] == json!("restored") => app.sync_views(),
                     Ok(outcome) if outcome["outcome"] == json!("refused") => {
                         app.ui.status = tl!("Could not undo the applied data set because the document changed since Apply.").to_owned();
@@ -629,11 +633,15 @@ pub(crate) fn take(app: &mut PhotocraftApp, _ctx: &egui::Context) {
                     Ok(_) => {}
                     Err(error) => app.ui.status = error,
                 }
+                app.variables_apply_token = 0;
             }
         }
         None => {
-            if !app.framework.dialogs.is_open::<VariablesDialog>() && app.session.variables_rollback_pending() {
-                let _ = app.run("image.variables.commitApply", json!({}));
+            // Closed without a result (a document closed under it, say): the rollback this dialog started
+            // goes with it. One an automation client began is not this dialog's to settle.
+            if !app.framework.dialogs.is_open::<VariablesDialog>() && app.variables_apply_token != 0 {
+                let _ = app.run("image.variables.commitApply", json!({"token": app.variables_apply_token}));
+                app.variables_apply_token = 0;
             }
         }
     }
